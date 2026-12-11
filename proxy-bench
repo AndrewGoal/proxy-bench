@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+#
+# proxy-bench - benchmark every proxy node in a Clash/Mihomo group by real download
+# throughput, store per-day results locally, show a ranked view, and push the top
+# nodes to Bark (or any notifier command you plug in).
+#
+# Usage:
+#   proxy-bench            # benchmark all nodes in the group (~6s per node)
+#   proxy-bench show [N]   # show results of the last N days (default 1)
+#
+# The script walks the group via the Clash API, switches the selector to each
+# node, downloads a big file for DURATION seconds, then restores the original
+# selection automatically.
+#
+# Configuration (environment variables):
+#   CLASH_SOCK           Clash/Mihomo controller unix socket
+#                        (default: VergeRev's per-uid socket, or CLASH_SOCK)
+#   PROXY_BENCH_GROUP    Group that contains the nodes to benchmark
+#                        (default: "流量用不完线路")
+#   PROXY_BENCH_SELECTOR Selector to switch nodes through
+#                        (default: "手动切换")
+#   PROXY_BENCH_TARGET   Fixed download URL for the benchmark
+#                        (default: auto-resolved from pacman, else a fallback)
+#   PROXY_BENCH_DURATION Seconds to download per node (default: 5)
+#   PROXY_BENCH_TOP_N    Nodes to include in the Bark push (default: 5)
+#   PROXY_BENCH_KEEP_DAYS Days of local history to keep (default: 30)
+#   PROXY_BENCH_BARK     Set to 0 to skip Bark pushing entirely
+#   PROXY_BENCH_BARK_CMD Notifier command receiving "<body>" "$@"
+#                        (default: ~/bin/bark-notify.sh if present)
+#
+# Results: ~/.local/share/proxy-bench/YYYY-MM-DD.json (30 days)
+# Log:     ~/.local/state/proxy-bench.log
+
+set -u
+
+GROUP="${PROXY_BENCH_GROUP:-流量用不完线路}"
+SELECTOR="${PROXY_BENCH_SELECTOR:-手动切换}"
+CANDIDATE="visual-studio-code-bin"  # big package used to auto-resolve a target
+SOCK="${CLASH_SOCK:-/run/clash-verge-service/users/$UID/verge-mihomo.sock}"
+DURATION="${PROXY_BENCH_DURATION:-5}"
+TOP_N="${PROXY_BENCH_TOP_N:-5}"
+KEEP_DAYS="${PROXY_BENCH_KEEP_DAYS:-30}"
+BARK="${PROXY_BENCH_BARK:-1}"
+BARK_CMD="${PROXY_BENCH_BARK_CMD:-$HOME/bin/bark-notify.sh}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}"
+DATA_DIR="$HOME/.local/share/proxy-bench"
+LOG="$STATE_DIR/proxy-bench.log"
+
+mkdir -p "$DATA_DIR"
+
+# ---------- Clash API ----------
+clash_api() { curl -s --max-time 10 --unix-socket "$SOCK" "$@"; }
+
+select_node() { # select_node <node> -> HTTP status code (204 = ok)
+  python3 - "$SOCK" "$SELECTOR" "$1" <<'PY'
+import sys, socket, http.client, json, urllib.parse
+sock, group, name = sys.argv[1:4]
+c = http.client.HTTPConnection("localhost")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sock); c.sock = s
+c.request("PUT", "/proxies/" + urllib.parse.quote(group, safe=""),
+          json.dumps({"name": name}), {"Content-Type": "application/json"})
+print(c.getresponse().status)
+PY
+}
+
+current_node() {
+  clash_api http://localhost/proxies | python3 -c "
+import json, sys
+d = json.load(sys.stdin)['proxies']
+print(d.get(sys.argv[1], {}).get('now', ''))" "$SELECTOR"
+}
+
+group_nodes() { # node names, one per line
+  clash_api http://localhost/proxies | python3 -c "
+import json, sys
+d = json.load(sys.stdin)['proxies']
+for n in d.get(sys.argv[1], {}).get('all', []):
+    if n not in ('DIRECT', 'REJECT'):
+        print(n)" "$GROUP"
+}
+
+# ---------- benchmark ----------
+bench_node() { # bench_node <node> -> "MB/s" (0 on failure)
+  local node="$1" tmp bytes
+  tmp=$(mktemp -d)
+  timeout -s INT "$DURATION" aria2c -x 8 -s 8 -k 1M \
+    --connect-timeout 3 --file-allocation=none -q --summary-interval=0 \
+    -d "$tmp" -o t.bin "$TARGET" >/dev/null 2>&1
+  if [ -f "$tmp/t.bin" ]; then
+    bytes=$(stat -c %s "$tmp/t.bin")
+    python3 -c "print(f'{$bytes / 1e6 / $DURATION:.1f}')"
+  else
+    echo 0
+  fi
+  rm -rf "$tmp"
+}
+
+# ---------- show ----------
+do_show() {
+  local days="${1:-1}" found=0
+  for i in $(seq 0 $((days - 1))); do
+    local f="$DATA_DIR/$(date -d "$i days ago" '+%F').json"
+    [ -f "$f" ] || continue
+    found=$((found + 1))
+    local alive total
+    alive=$(jq -r '.alive // 0' "$f")
+    total=$(jq '.results | length' "$f")
+    local yf="$DATA_DIR/$(date -d "$((i + 1)) days ago" '+%F').json"
+    local has_y=0
+    [ -f "$yf" ] && has_y=1
+    # bar length normalized to the day's max (20 cells)
+    local mmax
+    mmax=$(jq '[.[].mbps] | max // 1' "$f")
+    [ "${mmax:-0}" -le 0 ] && mmax=1
+    if [ "$has_y" = "1" ]; then
+      echo "===== $(jq -r '.date' "$f") ($alive/$total alive) vs yesterday ====="
+      jq -r --slurpfile y "$yf" --argjson mmax "$mmax" '
+        def bar: if . <= 0 then "" else
+          ((. / $mmax * 20 | floor) | if . > 20 then 20 else . end) as $n |
+          "█" * $n + "░" * (20 - $n) end;
+        .results | sort_by(-.mbps) | .[:10][] |
+        "  " + (.mbps|tostring) + " MB/s " + (.mbps|bar) + " " + .node +
+        (if ($y[0].results | map({(.node): .mbps}) | add)[.node] == null then "  (new)"
+         elif .mbps > ($y[0].results | map({(.node): .mbps}) | add)[.node] then "  ▲ " + ((.mbps - ($y[0].results | map({(.node): .mbps}) | add)[.node])|tostring)
+         elif .mbps < ($y[0].results | map({(.node): .mbps}) | add)[.node] then "  ▼ " + (($y[0].results | map({(.node): .mbps}) | add)[.node] - .mbps)|tostring
+         else "  ─" end)' "$f"
+    else
+      echo "===== $(jq -r '.date' "$f") ($alive/$total alive) ====="
+      jq -r --argjson mmax "$mmax" '
+        def bar: if . <= 0 then "" else
+          ((. / $mmax * 20 | floor) | if . > 20 then 20 else . end) as $n |
+          "█" * $n + "░" * (20 - $n) end;
+        .results | sort_by(-.mbps) | .[:10][] |
+        "  " + (.mbps|tostring) + " MB/s " + (.mbps|bar) + " " + .node' "$f"
+    fi
+    echo
+  done
+  [ "$found" -eq 0 ] && echo "no results yet - run: proxy-bench"
+  return 0
+}
+
+# ---------- main ----------
+case "${1:-run}" in
+  show) do_show "${2:-1}"; exit 0 ;;
+esac
+
+if [ ! -S "$SOCK" ]; then
+  echo "✗ Clash API socket not found: $SOCK (override with CLASH_SOCK)" >&2
+  exit 1
+fi
+
+if [ -n "${PROXY_BENCH_TARGET:-}" ]; then
+  TARGET="$PROXY_BENCH_TARGET"
+elif TARGET=$(pacman -Sp --print-format '%l' "$CANDIDATE" 2>/dev/null | head -1) && [ -n "$TARGET" ]; then
+  :
+else
+  TARGET="https://pkgs.omarchy.org/stable/x86_64/visual-studio-code-bin-1.150.0-1-x86_64.pkg.tar.zst"
+fi
+
+ORIG_NODE="$(current_node)"
+[ -z "$ORIG_NODE" ] && ORIG_NODE="DIRECT"
+restore() { select_node "$ORIG_NODE" >/dev/null 2>&1; }
+trap restore EXIT
+
+log() { printf '%s | %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+
+echo ">>> benchmark start (target: $TARGET)"
+log "bench start target=$TARGET"
+
+RESULTS_FILE=$(mktemp)
+: > "$RESULTS_FILE"
+alive=0
+total=0
+while IFS= read -r node; do
+  [ -z "$node" ] && continue
+  total=$((total + 1))
+  st=$(select_node "$node")
+  if [ "$st" != "204" ]; then
+    printf '{"node":"%s","mbps":0}\n' "$node" >> "$RESULTS_FILE"
+    echo "  ✗ switch failed  $node"
+    continue
+  fi
+  sleep 0.6
+  mbps=$(bench_node "$node")
+  printf '{"node":"%s","mbps":%s}\n' "$node" "${mbps:-0}" >> "$RESULTS_FILE"
+  if [ "${mbps:-0}" != "0" ]; then
+    echo "  $mbps MB/s  $node  ✓"
+    alive=$((alive + 1))
+  else
+    echo "  0 MB/s    $node  ✗ unreachable"
+  fi
+done < <(group_nodes)
+
+today="$(date '+%F')"
+jq -s --arg date "$today" --arg target "$TARGET" --argjson alive "$alive" \
+  '{date:$date, target:$target, alive:$alive, results: .}' "$RESULTS_FILE" \
+  > "$DATA_DIR/$today.json"
+rm -f "$RESULTS_FILE"
+
+find "$DATA_DIR" -name '*.json' -mtime +"$KEEP_DAYS" -delete
+
+# ---------- summary & push ----------
+TOTAL_N=$total
+ALIVE_N=$alive
+
+BODY=$(jq -r --argjson top "$TOP_N" '
+  "🚀 proxy nodes benchmark " + (.date // "") +
+  "\n" +
+  (.results | sort_by(-.mbps) | .[:$top][] | "  " + .node + "  " + (.mbps|tostring) + " MB/s") +
+  "\n" + (.results|length|tostring) + " nodes: " + (.alive|tostring) +
+  " alive / " + ((.results|length) - (.alive // 0)|tostring) + " unreachable" +
+  "\nfull ranking: proxy-bench show"' "$DATA_DIR/$today.json")
+
+if [ -z "$BODY" ]; then
+  BODY=$(python3 - "$DATA_DIR/$today.json" "$TOP_N" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+top = sorted(d["results"], key=lambda r: -r["mbps"])[: int(sys.argv[2])]
+lines = [f"  {r['node']}  {r['mbps']} MB/s" for r in top]
+print("\n".join(lines) if lines else "  (no node reachable)")
+PY
+)
+  BODY="🚀 proxy nodes benchmark $(date '+%m-%d %H:%M')
+${BODY}
+$TOTAL_N nodes: $ALIVE_N alive
+full ranking: proxy-bench show"
+fi
+
+echo
+echo ">>> done: $ALIVE_N / $TOTAL_N alive"
+if [ "$BARK" != "0" ] && [ -x "$BARK_CMD" ]; then
+  echo ">>> pushing Bark notification..."
+  "$BARK_CMD" "$BODY" --title "Proxy node benchmark" --group "proxy-bench" \
+    || log "bark push failed"
+elif [ "$BARK" != "0" ]; then
+  echo ">>> Bark disabled (set PROXY_BENCH_BARK=0 or install a notifier at $BARK_CMD)"
+fi
+echo ">>> local view: proxy-bench show"
+log "bench done alive=$ALIVE_N total=$TOTAL_N"

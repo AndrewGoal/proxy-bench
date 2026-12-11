@@ -1,0 +1,6 @@
+[Unit]
+Description=Proxy node speed benchmark
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/proxy-bench

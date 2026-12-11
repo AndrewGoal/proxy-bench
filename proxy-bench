@@ -110,8 +110,8 @@ do_show() {
     [ -f "$yf" ] && has_y=1
     # bar length normalized to the day's max (20 cells)
     local mmax
-    mmax=$(jq '[.[].mbps] | max // 1' "$f")
-    [ "${mmax:-0}" -le 0 ] && mmax=1
+    mmax=$(jq '[.results[].mbps] | max // 1' "$f")
+    awk -v m="$mmax" "BEGIN{exit !(m+0 <= 0)}" || mmax=1
     if [ "$has_y" = "1" ]; then
       echo "===== $(jq -r '.date' "$f") ($alive/$total alive) vs yesterday ====="
       jq -r --slurpfile y "$yf" --argjson mmax "$mmax" '

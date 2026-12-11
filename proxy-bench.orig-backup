@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+#
+# 代理节点每日测速（对标 ~/bin/tvbox-healthcheck.sh 的风格）
+#
+# 用法:
+#   proxy-bench            # 测速：依次切换「🛁 流量用不完线路」分组下全部节点，
+#                          #       每个节点下载 5 秒测吞吐，结果存本地 + 推送 Bark
+#   proxy-bench show [N]   # 查看最近 N 天（默认 1 天）的测速排名
+#
+# 行为:
+#   - 每节点约 6s（87 节点约 9 分钟）；测完自动恢复原来的节点选择
+#   - 结果: ~/.local/share/proxy-bench/YYYY-MM-DD.json（保留 30 天）
+#   - 运行日志: ~/.local/state/proxy-bench.log
+#   - 测试目标: 从 pacman 动态解析一个大包，真实反映下载能力
+#   - Bark 推送: 复用 ~/bin/bark-notify.sh（自带重试/离线队列/补发）
+
+set -u
+
+GROUP="🛁 流量用不完线路"          # 被测节点所在的分组
+SELECTOR="🕹️ 手动切换"  # 节点所在选择器（默认线路组指向它；测完恢复原值）
+CANDIDATE="visual-studio-code-bin" # 测速目标包（大文件，版本更新后 URL 自动跟随）
+SOCK="${CLASH_SOCK:-/run/clash-verge-service/users/$UID/verge-mihomo.sock}"
+DURATION=5                        # 每节点下载秒数
+TOP_N=5                           # Bark 推送的排名条数
+KEEP_DAYS=30
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}"
+DATA_DIR="$HOME/.local/share/proxy-bench"
+LOG="$STATE_DIR/proxy-bench.log"
+
+mkdir -p "$DATA_DIR"
+
+# ---------- Clash API ----------
+clash_api() { curl -s --max-time 10 --unix-socket "$SOCK" "$@"; }
+
+select_node() { # select_node <节点名> -> HTTP 状态码（204 表示成功）
+  python3 - "$SOCK" "$SELECTOR" "$1" <<'PY'
+import sys, socket, http.client, json, urllib.parse
+sock, group, name = sys.argv[1:4]
+c = http.client.HTTPConnection("localhost")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sock); c.sock = s
+c.request("PUT", "/proxies/" + urllib.parse.quote(group, safe=""),
+          json.dumps({"name": name}), {"Content-Type": "application/json"})
+print(c.getresponse().status)
+PY
+}
+
+current_node() {
+  clash_api http://localhost/proxies | python3 -c "
+import json, sys
+d = json.load(sys.stdin)['proxies']
+print(d.get(sys.argv[1], {}).get('now', ''))" "$SELECTOR"
+}
+
+group_nodes() { # 输出分组下节点名（每行一个）
+  clash_api http://localhost/proxies | python3 -c "
+import json, sys
+d = json.load(sys.stdin)['proxies']
+for n in d.get(sys.argv[1], {}).get('all', []):
+    if n not in ('DIRECT', 'REJECT'):
+        print(n)" "$GROUP"
+}
+
+# ---------- 测速 ----------
+bench_node() { # bench_node <节点名> -> 打印 "MB/s"（失败为 0）
+  local node="$1" tmp bytes
+  tmp=$(mktemp -d)
+  timeout -s INT "$DURATION" aria2c -x 8 -s 8 -k 1M \
+    --connect-timeout 3 --file-allocation=none -q --summary-interval=0 \
+    -d "$tmp" -o t.bin "$TARGET" >/dev/null 2>&1
+  if [ -f "$tmp/t.bin" ]; then
+    bytes=$(stat -c %s "$tmp/t.bin")
+    python3 -c "print(f'{$bytes / 1e6 / $DURATION:.1f}')"
+  else
+    echo 0
+  fi
+  rm -rf "$tmp"
+}
+
+# ---------- show ----------
+do_show() {
+  local days="${1:-1}" found=0
+  for i in $(seq 0 $((days - 1))); do
+    local f="$DATA_DIR/$(date -d "$i days ago" '+%F').json"
+    [ -f "$f" ] || continue
+    found=$((found + 1))
+    local alive total
+    alive=$(jq -r '.alive // 0' "$f")
+    total=$(jq '.results | length' "$f")
+    local yf="$DATA_DIR/$(date -d "$((i + 1)) days ago" '+%F').json"
+    local has_y=0
+    [ -f "$yf" ] && has_y=1
+    # 速度条长度按当日最高值归一（上限 20 格）
+    local mmax
+    mmax=$(jq '[.[].mbps] | max // 1' "$f")
+    [ "${mmax:-0}" -le 0 ] && mmax=1
+    if [ "$has_y" = "1" ]; then
+      echo "===== $(jq -r '.date' "$f")（存活 $alive/$total）较昨日 ====="
+      jq -r --slurpfile y "$yf" --argjson mmax "$mmax" '
+        def bar: if . <= 0 then "" else
+          ((. / $mmax * 20 | floor) | if . > 20 then 20 else . end) as $n |
+          "█" * $n + "░" * (20 - $n) end;
+        .results | sort_by(-.mbps) | .[:10][] |
+        "  " + (.mbps|tostring) + " MB/s " + (.mbps|bar) + " " + .node +
+        (if ($y[0].results | map({(.node): .mbps}) | add)[.node] == null then "  (新)"
+         elif .mbps > ($y[0].results | map({(.node): .mbps}) | add)[.node] then "  ▲ " + ((.mbps - ($y[0].results | map({(.node): .mbps}) | add)[.node])|tostring)
+         elif .mbps < ($y[0].results | map({(.node): .mbps}) | add)[.node] then "  ▼ " + (($y[0].results | map({(.node): .mbps}) | add)[.node] - .mbps)|tostring
+         else "  ─" end)' "$f"
+    else
+      echo "===== $(jq -r '.date' "$f")（存活 $alive/$total）====="
+      jq -r --argjson mmax "$mmax" '
+        def bar: if . <= 0 then "" else
+          ((. / $mmax * 20 | floor) | if . > 20 then 20 else . end) as $n |
+          "█" * $n + "░" * (20 - $n) end;
+        .results | sort_by(-.mbps) | .[:10][] |
+        "  " + (.mbps|tostring) + " MB/s " + (.mbps|bar) + " " + .node' "$f"
+    fi
+    echo
+  done
+  [ "$found" -eq 0 ] && echo "还没有测速记录，跑一次: proxy-bench"
+  return 0
+}
+
+# ---------- main ----------
+case "${1:-run}" in
+  show) do_show "${2:-1}"; exit 0 ;;
+esac
+
+if [ ! -S "$SOCK" ]; then
+  echo "✗ 找不到 Clash API socket: $SOCK（可用 CLASH_SOCK 覆盖）" >&2
+  exit 1
+fi
+
+if TARGET=$(pacman -Sp --print-format '%l' "$CANDIDATE" 2>/dev/null | head -1) && [ -n "$TARGET" ]; then
+  :
+else
+  TARGET="https://pkgs.omarchy.org/stable/x86_64/visual-studio-code-bin-1.150.0-1-x86_64.pkg.tar.zst"
+fi
+
+ORIG_NODE="$(current_node)"
+[ -z "$ORIG_NODE" ] && ORIG_NODE="DIRECT"
+restore() { select_node "$ORIG_NODE" >/dev/null 2>&1; }
+trap restore EXIT
+
+log() { printf '%s | %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+
+echo ">>> 代理节点测速开始（目标: $TARGET）"
+log "bench start target=$TARGET"
+
+# 先补发之前积压的 Bark 告警（沿用 tvbox-healthcheck 的习惯）
+~/bin/bark-notify.sh --flush >/dev/null 2>&1 || true
+
+# 收集结果，结束后一次性写 JSON（避免逐节点拼接出错）
+RESULTS_FILE=$(mktemp)
+: > "$RESULTS_FILE"
+alive=0
+total=0
+while IFS= read -r node; do
+  [ -z "$node" ] && continue
+  total=$((total + 1))
+  st=$(select_node "$node")
+  if [ "$st" != "204" ]; then
+    printf '{"node":"%s","mbps":0}\n' "$node" >> "$RESULTS_FILE"
+    echo "  ✗ 切换失败  $node"
+    continue
+  fi
+  sleep 0.6
+  mbps=$(bench_node "$node")
+  printf '{"node":"%s","mbps":%s}\n' "$node" "${mbps:-0}" >> "$RESULTS_FILE"
+  if [ "${mbps:-0}" != "0" ]; then
+    echo "  $mbps MB/s  $node  ✓"
+    alive=$((alive + 1))
+  else
+    echo "  0 MB/s    $node  ✗ 不可达"
+  fi
+done < <(group_nodes)
+
+today="$(date '+%F')"
+jq -s --arg date "$today" --arg target "$TARGET" --argjson alive "$alive" \
+  '{date:$date, target:$target, alive:$alive, results: .}' "$RESULTS_FILE" \
+  > "$DATA_DIR/$today.json"
+rm -f "$RESULTS_FILE"
+
+find "$DATA_DIR" -name '*.json' -mtime +"$KEEP_DAYS" -delete
+
+# ---------- 汇总与推送 ----------
+TOTAL_N=$total
+ALIVE_N=$alive
+
+BODY=$(jq -r --argjson top "$TOP_N" '
+  "🚀 代理节点测速 " + (.date // "") +
+  "\n" +
+  (.results | sort_by(-.mbps) | .[:$top][] | "  " + .node + "  " + (.mbps|tostring) + " MB/s") +
+  "\n其余 " + (.results|length|tostring) + " 节点: " + (.alive|tostring) +
+  " 可用 / " + ((.results|length) - (.alive // 0)|tostring) + " 不可达" +
+  "\n完整排名: proxy-bench show"' "$DATA_DIR/$today.json")
+
+if [ -z "$BODY" ]; then
+  # jq 表达式失败时退回简单格式（从 JSON 里直接抽非零结果）
+  BODY=$(python3 - "$DATA_DIR/$today.json" "$TOP_N" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+top = sorted(d["results"], key=lambda r: -r["mbps"])[: int(sys.argv[2])]
+lines = [f"  {r['node']}  {r['mbps']} MB/s" for r in top]
+print("\n".join(lines) if lines else "  （无可用节点）")
+PY
+)
+  BODY="🚀 代理节点测速 $(date '+%m-%d %H:%M')
+${BODY}
+其余 $TOTAL_N 节点: $ALIVE_N 可用
+完整排名: proxy-bench show"
+fi
+
+echo
+echo ">>> 完成: $ALIVE_N / $TOTAL_N 可用"
+echo ">>> Bark 推送中..."
+~/bin/bark-notify.sh "$BODY" --title "代理节点测速" --group "proxy-bench" || log "bark push failed"
+echo ">>> 本地查看: proxy-bench show"
+log "bench done alive=$ALIVE_N total=$TOTAL_N"
